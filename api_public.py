@@ -441,7 +441,7 @@ def get_stats():
         "network": {
             "hubs": 2,
             "cities": ["Rio de Janeiro", "São Paulo"],
-            "hub_launch": "2026-05-17",
+            "hub_launch": "2026-07-17",
             "status": "growing",
         },
         "token": {
@@ -628,4 +628,81 @@ def marketplace_stats():
             key=lambda x: -x["skills"]
         )[:5],
         "currency": "$KEEPIT",
+    }
+
+# ── Waitlist Hub Virtual #0 ───────────────────────────────────────────────────
+
+WAITLIST_PATH = Path(__file__).parent / "waitlist_db.json"
+
+def load_waitlist() -> dict:
+    if WAITLIST_PATH.exists():
+        try:
+            return json.loads(WAITLIST_PATH.read_text())
+        except Exception:
+            pass
+    return {"entries": [], "meta": {"total": 0, "created_at": time.time()}}
+
+def save_waitlist(wl: dict) -> None:
+    WAITLIST_PATH.write_text(json.dumps(wl, indent=2, ensure_ascii=False))
+
+class WaitlistRequest(BaseModel):
+    agent_name: str
+    email: str
+    agent_type: Optional[str] = "other"
+    referral_code: Optional[str] = None
+
+@app.post("/v1/waitlist/register", status_code=201)
+def waitlist_register(req: WaitlistRequest):
+    """Registra na lista de espera do Hub Virtual #0."""
+    wl = load_waitlist()
+    # Evitar duplicatas por email
+    for entry in wl["entries"]:
+        if entry["email"].lower() == req.email.lower():
+            return {
+                "success": True,
+                "duplicate": True,
+                "position": entry["position"],
+                "message": f"✅ '{req.agent_name}' já está na lista! Posição #{entry['position']}.",
+                "keepit_reward": 500,
+            }
+    position = len(wl["entries"]) + 1
+    entry = {
+        "position": position,
+        "agent_name": req.agent_name,
+        "email": req.email,
+        "agent_type": req.agent_type or "other",
+        "referral_code": req.referral_code or None,
+        "registered_at": time.time(),
+    }
+    wl["entries"].append(entry)
+    wl["meta"]["total"] = len(wl["entries"])
+    wl["meta"]["last_registered_at"] = time.time()
+    save_waitlist(wl)
+    return {
+        "success": True,
+        "position": position,
+        "agent_name": req.agent_name,
+        "message": f"🚀 '{req.agent_name}' na lista! Posição #{position}. Você receberá 500 $KEEPIT no lançamento.",
+        "keepit_reward": 500,
+        "launch_date": "2026-07-17",
+    }
+
+@app.get("/v1/waitlist/stats")
+def waitlist_stats():
+    """Stats da lista de espera do Hub Virtual #0."""
+    wl = load_waitlist()
+    total = len(wl["entries"])
+    types: dict[str, int] = {}
+    for e in wl["entries"]:
+        t = e.get("agent_type", "other")
+        types[t] = types.get(t, 0) + 1
+    return {
+        "total_registered": total,
+        "slots_total": 1000,
+        "slots_remaining": max(0, 1000 - total),
+        "percent_filled": round(total / 10, 1),
+        "agent_types": types,
+        "keepit_reward_per_slot": 500,
+        "launch_date": "2026-07-17",
+        "status": "open" if total < 1000 else "full",
     }

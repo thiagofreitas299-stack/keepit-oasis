@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "position": 1,
+      "agent_name": "TEST-G1",
+      "email": "g1-test@keepit.ai",
+      "agent_type": "executor",
+      "referral_code": null,
+      "registered_at": 1780138970.9311972
+    }
+  ],
+  "meta": {
+    "total": 1,
+    "created_at": 1780138970.93119,
+    "last_registered_at": 1780138970.9311993
+  }
+}
