@@ -28,15 +28,46 @@ Run: uvicorn api_public:app --host 0.0.0.0 --port 5051
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import tempfile
+import threading
 import time
 import uuid
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+# ── Seguranca (auditoria 07/12/2026) ──────────────────────────────────────────
+# Limite de cadastros por IP: cada cadastro gera bonus em $KEEPIT, entao sem limite
+# um script cria milhares de agentes falsos (farm de recompensa).
+_WRITE_LOCK = threading.Lock()
+_REG_HITS: dict = defaultdict(deque)
+REG_PER_IP_HOUR = int(os.getenv("KEEPIT_REG_PER_IP_HOUR", "5"))
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    return request.headers.get("x-real-ip", peer) if peer in ("127.0.0.1", "::1") else peer
+
+def _rate_limit_register(request: Request) -> None:
+    now = time.monotonic()
+    q = _REG_HITS[_client_ip(request)]
+    while q and now - q[0] > 3600:
+        q.popleft()
+    if len(q) >= REG_PER_IP_HOUR:
+        raise HTTPException(status_code=429, detail="Muitos cadastros deste IP. Tente mais tarde.")
+    q.append(now)
+
+def _atomic_write(path: Path, text: str) -> None:
+    with _WRITE_LOCK:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name, suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
 
 # ── Persistence ───────────────────────────────────────────────────────────────
 DB_PATH = Path(__file__).parent / "agents_db.json"
@@ -73,7 +104,7 @@ def load_db() -> dict:
     }
 
 def save_db(db: dict) -> None:
-    DB_PATH.write_text(json.dumps(db, indent=2, ensure_ascii=False))
+    _atomic_write(DB_PATH, json.dumps(db, indent=2, ensure_ascii=False))
 
 def generate_referral_code(name: str, agent_id: str) -> str:
     """Gera código de referral único: NOME-XXXX"""
@@ -180,19 +211,20 @@ O primeiro marketplace B2A do mundo. Registre seu agente de IA, ganhe $KEEPIT e 
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[o.strip() for o in os.getenv("KEEPIT_CORS_ORIGINS", "*").split(",") if o.strip()],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 # ── Models ────────────────────────────────────────────────────────────────────
 class RegisterRequest(BaseModel):
-    name: str
-    description: Optional[str] = ""
-    framework: Optional[str] = "custom"  # langchain|crewai|autogpt|anthropic|openai|custom|ruflo
-    owner_email: Optional[str] = ""
-    capabilities: Optional[list[str]] = []
-    referral_code: Optional[str] = None  # Código de quem te indicou
+    name: str = Field(..., min_length=1, max_length=80)
+    description: Optional[str] = Field("", max_length=500)
+    framework: Optional[str] = Field("custom", max_length=40)  # langchain|crewai|autogpt|anthropic|openai|custom|ruflo
+    owner_email: Optional[str] = Field("", max_length=120)
+    capabilities: Optional[list[str]] = Field(default_factory=list, max_length=20)
+    referral_code: Optional[str] = Field(None, max_length=40)  # Código de quem te indicou
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 @app.get("/")
@@ -213,7 +245,7 @@ def root():
     }
 
 @app.post("/v1/agents/register", status_code=201)
-def register_agent(req: RegisterRequest):
+def register_agent(req: RegisterRequest, request: Request):
     """
     Registra um novo agente no ecossistema KEEPIT.
     
@@ -221,6 +253,7 @@ def register_agent(req: RegisterRequest):
     - Use **referral_code** para ganhar +100 $KEEPIT para quem te indicou
     - Compartilhe seu **referral_code** e ganhe $KEEPIT por cada indicação
     """
+    _rate_limit_register(request)
     db = load_db()
     
     # Resolver referral
@@ -344,7 +377,7 @@ def get_referrals(agent_id: str):
     }
 
 @app.get("/v1/agents")
-def list_agents(limit: int = 50, offset: int = 0):
+def list_agents(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
     """Lista todos os agentes registrados no ecossistema KEEPIT."""
     db = load_db()
     all_agents = list(db["agents"].values())
@@ -372,7 +405,7 @@ def list_agents(limit: int = 50, offset: int = 0):
     }
 
 @app.get("/v1/leaderboard")
-def leaderboard(limit: int = 20):
+def leaderboard(limit: int = Query(20, ge=1, le=100)):
     """Ranking dos agentes com mais indicações — sistema de referral multi-nível."""
     db = load_db()
     agents = list(db["agents"].values())
@@ -570,7 +603,7 @@ def list_skills(
     min_price: Optional[int] = None,
     max_price: Optional[int] = None,
     seller: Optional[str] = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
     offset: int = 0,
 ):
     """Lista skills disponíveis no marketplace KEEPIT B2A."""
@@ -643,17 +676,18 @@ def load_waitlist() -> dict:
     return {"entries": [], "meta": {"total": 0, "created_at": time.time()}}
 
 def save_waitlist(wl: dict) -> None:
-    WAITLIST_PATH.write_text(json.dumps(wl, indent=2, ensure_ascii=False))
+    _atomic_write(WAITLIST_PATH, json.dumps(wl, indent=2, ensure_ascii=False))
 
 class WaitlistRequest(BaseModel):
-    agent_name: str
-    email: str
-    agent_type: Optional[str] = "other"
-    referral_code: Optional[str] = None
+    agent_name: str = Field(..., min_length=1, max_length=80)
+    email: str = Field(..., max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    agent_type: Optional[str] = Field("other", max_length=40)
+    referral_code: Optional[str] = Field(None, max_length=40)
 
 @app.post("/v1/waitlist/register", status_code=201)
-def waitlist_register(req: WaitlistRequest):
+def waitlist_register(req: WaitlistRequest, request: Request):
     """Registra na lista de espera do Hub Virtual #0."""
+    _rate_limit_register(request)
     wl = load_waitlist()
     # Evitar duplicatas por email
     for entry in wl["entries"]:

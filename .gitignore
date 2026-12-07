@@ -1,0 +1,8 @@
+
+# Seguranca (auditoria 07/12/2026)
+.env
+*.env
+*.pem
+*.key
+__pycache__/
+*.pyc
